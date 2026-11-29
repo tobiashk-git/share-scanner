@@ -61,6 +61,12 @@
       font-weight:600;text-align:center;vertical-align:bottom;padding:.5rem .4rem;
       white-space:nowrap;cursor:pointer;border-bottom:1px solid var(--border);user-select:none;}
     thead th .arrow{opacity:.5;font-size:.7em;}
+    /* Pinned column titles: the table's own thead can't stick to the page because
+       .tablewrap scrolls sideways, so a copy of it sits pinned under the tabs,
+       overlaying the real one, and follows the table's sideways scroll. */
+    .stickhead{position:sticky;z-index:14;overflow:hidden;}
+    .stickhead[hidden]{display:none;}
+    .stickhead table{table-layout:fixed;min-width:0;}
     /* Cap header text width so multi-word headers WRAP (shrinking the column).
        Needed because the table is max-content, which otherwise never wraps. */
     .thw{display:inline-block;max-width:4.2rem;white-space:normal;line-height:1.15;vertical-align:bottom;}
@@ -173,6 +179,20 @@
       padding:.5rem .85rem;font-size:.85rem;font-weight:600;cursor:pointer;text-decoration:none;}
     .actbtn:active{background:var(--panel2);}
     .acthint{font-size:.72rem;color:var(--muted);margin:.1rem 0 .2rem;}
+    /* watchlist sync */
+    .hbtn .dot{display:inline-block;width:.45rem;height:.45rem;border-radius:50%;margin-left:.35rem;
+      vertical-align:middle;background:rgba(255,255,255,.35);}
+    .hbtn .dot.ok{background:#7ee0b0;} .hbtn .dot.err{background:#ffd98a;}
+    .hbtn .dot.busy{background:#fff;animation:pulse .8s ease-in-out infinite alternate;}
+    @keyframes pulse{from{opacity:.3}to{opacity:1}}
+    .syncp{font-size:.85rem;line-height:1.5;margin:.3rem 0 .8rem;}
+    .synclab{display:block;font-size:.72rem;color:var(--muted);margin:.6rem 0 .25rem;font-weight:600;}
+    .syncin{font-size:16px;}   /* 16px stops iOS zooming into the field */
+    .syncstat{background:var(--panel);border:1px solid var(--border);border-radius:.6rem;
+      padding:.6rem .7rem;font-size:.85rem;margin:.3rem 0 .6rem;line-height:1.5;}
+    .syncstat .err{color:#ffd98a;}
+    .syncrow{display:flex;gap:.5rem;flex-wrap:wrap;margin:.4rem 0;}
+    .syncol{font-size:.8rem;color:var(--muted);line-height:1.55;padding-left:1.2rem;margin:.2rem 0;}
     /* Ask Claude chips */
     .askbox{border:1px solid var(--border);border-radius:.7rem;padding:.1rem .75rem .7rem;
       margin:.75rem 0 .3rem;background:rgba(255,255,255,.02);}
@@ -249,6 +269,7 @@
   <header>
     <div class="hrow">
       <div class="htitle">Share Scanner</div>
+      <button class="hbtn" id="syncBtn" title="Sync watchlists between devices">⇅ Sync<span class="dot" id="syncDot"></span></button>
       <button class="hbtn" id="refresh">↻ Refresh</button>
     </div>
     <div class="subtle" id="dataAge">Loading…</div>
@@ -270,7 +291,8 @@
   <div class="count" id="count"></div>
   <div class="hint" id="hint"></div>
 
-  <div class="tablewrap"><div id="table"></div></div>
+  <div class="stickhead" id="stickHead" hidden></div>
+  <div class="tablewrap" id="tableWrap"><div id="table"></div></div>
 
   <div class="sheet" id="sheet" hidden>
     <div class="sheet-backdrop" id="sheetBackdrop"></div>
@@ -285,6 +307,21 @@
       </div>
       <div class="sheet-sub" id="dSub"></div>
       <div class="sheet-body" id="dBody"></div>
+    </div>
+  </div>
+
+  <div class="sheet" id="syncSheet" hidden>
+    <div class="sheet-backdrop" id="syncBackdrop"></div>
+    <div class="sheet-card">
+      <div class="grip"></div>
+      <div class="sheet-head">
+        <div>
+          <div class="tk">Sync watchlists</div>
+          <div class="nm">Phone ⇄ desktop, through your private GitHub repo</div>
+        </div>
+        <button class="close" id="syncClose" aria-label="Close">✕</button>
+      </div>
+      <div class="sheet-body" id="syncBody"></div>
     </div>
   </div>
 
@@ -340,7 +377,205 @@
     if (wl[key][ticker]) delete wl[key][ticker];
     else wl[key][ticker] = { row: row, asOf: stamp };
     saveWL(wl);
+    // Note when this star last changed, so sync knows which device's change is newer.
+    const log = loadLog();
+    (log[key] = log[key] || {})[ticker] = { t: Date.now(), on: !!wl[key][ticker] };
+    saveLog(log);
+    queueSync(1200);
   }
+
+  // ---- watchlist sync (optional) ----
+  // The watchlists also live in watchlists.json in a PRIVATE GitHub repo, reached
+  // with a token kept on each device (never in this public repo). Every star change
+  // is time-stamped per ticker; a sync merges both sides, the newer change per
+  // ticker wins, and removals are kept as {on:false} so they don't come back.
+  const SYNC_CFG = "scanner_sync";        // {repo, token} on THIS device
+  const WL_LOG = "scanner_wl_log";        // {key:{ticker:{t, on}}}
+  const SYNC_FILE = "watchlists.json";
+  const DEFAULT_REPO = "tobiashk-git/scanner-sync";
+  const sync = { busy: false, again: false, timer: null, last: null, err: null };
+
+  function syncCfg() { try { return JSON.parse(localStorage.getItem(SYNC_CFG)) || null; } catch (e) { return null; } }
+  function loadLog() { try { return JSON.parse(localStorage.getItem(WL_LOG)) || {}; } catch (e) { return {}; } }
+  function saveLog(l) { localStorage.setItem(WL_LOG, JSON.stringify(l)); }
+
+  function queueSync(delay) {
+    if (!syncCfg()) return;
+    clearTimeout(sync.timer);
+    sync.timer = setTimeout(syncNow, delay || 0);
+  }
+
+  function b64enc(str) {
+    const b = new TextEncoder().encode(str);
+    let s = "";
+    for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
+  function b64dec(b64) {
+    const s = atob(b64.replace(/\s/g, ""));
+    const b = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
+    return new TextDecoder().decode(b);
+  }
+
+  function ghFetch(cfg, method, body) {
+    return fetch("https://api.github.com/repos/" + cfg.repo + "/contents/" + SYNC_FILE, {
+      method, cache: "no-store",
+      headers: Object.assign({ "Authorization": "Bearer " + cfg.token, "Accept": "application/vnd.github+json" },
+                             body ? { "Content-Type": "application/json" } : {}),
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  }
+  function ghError(status) {
+    if (status === 401) return "GitHub didn't accept the token (mistyped or expired).";
+    if (status === 403 || status === 404) return "The token can't read and write " + SYNC_FILE + " in that repo. Check the repo name, and that the token has Contents: Read and write on it.";
+    return "GitHub replied " + status + ".";
+  }
+  async function ghGet(cfg) {
+    const r = await ghFetch(cfg, "GET");
+    if (r.status === 404) return { sha: null, data: null };   // no file yet (or no access: the write will say)
+    if (!r.ok) throw new Error(ghError(r.status));
+    const j = await r.json();
+    return { sha: j.sha, data: JSON.parse(b64dec(j.content)) };
+  }
+  // true = written; false = the other device wrote first (merge again and retry).
+  async function ghPut(cfg, data, sha) {
+    const body = { message: "Sync watchlists", content: b64enc(JSON.stringify(data)) };
+    if (sha) body.sha = sha;
+    const r = await ghFetch(cfg, "PUT", body);
+    if (r.ok) return true;
+    if (r.status === 409 || r.status === 422) return false;
+    throw new Error(ghError(r.status));
+  }
+
+  // Merge this device (watchlists + change log) with the synced copy. Keys are
+  // sorted so the same content always serialises the same way on every device.
+  function mergeWL(wl, log, remote) {
+    const R0 = (remote && remote.items) || {};
+    const items = {};
+    const keys = new Set([...Object.keys(wl), ...Object.keys(log), ...Object.keys(R0)]);
+    for (const key of [...keys].sort()) {
+      const L = wl[key] || {}, G = log[key] || {}, R = R0[key] || {};
+      const out = {};
+      const tkrs = new Set([...Object.keys(L), ...Object.keys(G), ...Object.keys(R)]);
+      for (const tkr of [...tkrs].sort()) {
+        // Starred here before sync existed = time 0, so any later change elsewhere wins.
+        const loc = (L[tkr] || G[tkr]) ? { t: G[tkr] ? G[tkr].t : 0, on: !!L[tkr] } : null;
+        const rem = R[tkr] || null;
+        const win = !loc ? rem : !rem ? loc
+          : rem.t !== loc.t ? (rem.t > loc.t ? rem : loc)
+          : { t: loc.t, on: loc.on || rem.on };
+        const e = { t: win.t, on: !!win.on };
+        if (e.on) {
+          // keep the newest saved scan row from either side
+          const a = L[tkr], b = rem && rem.row ? rem : null;
+          const snap = a && b ? ((b.asOf || "") > (a.asOf || "") ? b : a) : (a || b);
+          if (snap) { e.row = snap.row; e.asOf = snap.asOf; }
+        } else if (Date.now() - e.t > 400 * 864e5) {
+          continue;   // forget removals over a year old
+        }
+        out[tkr] = e;
+      }
+      if (Object.keys(out).length) items[key] = out;
+    }
+    return items;
+  }
+
+  function applyMerged(items) {
+    const wl = {}, log = {};
+    for (const [key, ents] of Object.entries(items)) {
+      const scan = state.data && state.data.scans[key];
+      for (const [tkr, e] of Object.entries(ents)) {
+        (log[key] = log[key] || {})[tkr] = { t: e.t, on: e.on };
+        if (!e.on) continue;
+        let row = e.row, asOf = e.asOf;
+        if (!row && scan) { row = scan.rows.find(r => r.Ticker === tkr); asOf = scanStamp(scan); }
+        if (row) (wl[key] = wl[key] || {})[tkr] = { row, asOf };
+      }
+    }
+    const before = JSON.stringify(Object.keys(loadWL()).sort().map(k => [k, Object.keys(loadWL()[k]).sort()]));
+    saveWL(wl); saveLog(log);
+    const after = JSON.stringify(Object.keys(wl).sort().map(k => [k, Object.keys(wl[k]).sort()]));
+    if (before !== after && state.data) { renderTabs(); render(); }
+  }
+
+  async function syncNow() {
+    const cfg = syncCfg();
+    if (!cfg) return;
+    if (sync.busy) { sync.again = true; return; }
+    sync.busy = true; sync.err = null; paintSync();
+    try {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const remote = await ghGet(cfg);
+        const items = mergeWL(loadWL(), loadLog(), remote.data);
+        applyMerged(items);
+        if (remote.data && JSON.stringify(items) === JSON.stringify(remote.data.items)) break;   // already the same
+        if (await ghPut(cfg, { v: 1, updated: new Date().toISOString(), items }, remote.sha)) break;
+      }
+      sync.last = new Date();
+    } catch (e) {
+      sync.err = e instanceof TypeError ? "Couldn't reach GitHub (offline?)." : (e.message || String(e));
+    }
+    sync.busy = false; paintSync();
+    if (sync.again) { sync.again = false; syncNow(); }
+  }
+
+  function paintSync() {
+    const dot = $("syncDot"), cfg = syncCfg();
+    dot.className = "dot" + (!cfg ? "" : sync.busy ? " busy" : sync.err ? " err" : sync.last ? " ok" : "");
+    $("syncBtn").title = !cfg ? "Sync watchlists between devices (not set up on this device)"
+      : sync.err ? "Sync problem: " + sync.err : sync.last ? "Watchlists synced" : "Sync watchlists";
+    if (!$("syncSheet").hidden) renderSyncSheet();
+  }
+
+  function renderSyncSheet(msg) {
+    const cfg = syncCfg();
+    let h = "";
+    if (!cfg) {
+      h += '<p class="syncp">Keep the same watchlists on your phone and the desktop app. They\'re kept in a ' +
+        "<b>private</b> GitHub repo, and each device connects with a token that can only read and write that one repo.</p>" +
+        '<label class="synclab" for="syncRepo">Repo</label>' +
+        '<input class="search syncin" id="syncRepo" value="' + esc(DEFAULT_REPO) + '" autocapitalize="none" autocorrect="off" spellcheck="false">' +
+        '<label class="synclab" for="syncTok">Token</label>' +
+        '<input class="search syncin" id="syncTok" type="password" placeholder="github_pat_…" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="off">' +
+        '<div class="syncrow"><button class="actbtn" id="syncConnect">Connect this device</button></div>' +
+        (msg ? '<div class="syncstat"><span class="err">⚠ ' + esc(msg) + "</span></div>" : "") +
+        '<div class="sec-title">Getting a token (once)</div><ol class="syncol">' +
+        "<li>On github.com: your picture → Settings → Developer settings → Personal access tokens → <b>Fine-grained tokens</b> → Generate new token.</li>" +
+        "<li>Repository access: <b>Only select repositories</b> → <b>scanner-sync</b>.</li>" +
+        "<li>Permissions → Repository permissions → <b>Contents: Read and write</b>.</li>" +
+        "<li>Generate, copy it, and paste it here. Use the same token on each device.</li></ol>";
+    } else {
+      const wl = loadWL();
+      const counts = STRATEGY_DEFS.map(d => d.label + " " + Object.keys(wl[d.key] || {}).length).join(" · ");
+      const when = sync.last ? sync.last.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : null;
+      h += '<div class="syncstat">' +
+        (sync.busy ? "Syncing…" : sync.err ? '<span class="err">⚠ ' + esc(sync.err) + "</span>" :
+         when ? "✓ In sync (checked " + when + ")" : "Not synced yet") +
+        '<br><span class="muted">Watched: ' + esc(counts) + "</span></div>" +
+        '<div class="syncrow"><button class="actbtn" id="syncGo">⇅ Sync now</button>' +
+        '<button class="actbtn" id="syncOff">Disconnect this device</button></div>' +
+        '<p class="syncp muted">Stars sync by themselves a moment after you change them, and whenever the app opens or comes back to the front. ' +
+        "Repo: " + esc(cfg.repo) + ".<br>Disconnecting keeps this device's watchlists; it just stops syncing them.</p>";
+    }
+    $("syncBody").innerHTML = h;
+    const go = $("syncGo"), off = $("syncOff"), con = $("syncConnect");
+    if (go) go.onclick = () => syncNow();
+    if (off) off.onclick = () => { localStorage.removeItem(SYNC_CFG); sync.last = sync.err = null; paintSync(); renderSyncSheet(); };
+    if (con) con.onclick = async () => {
+      const repo = $("syncRepo").value.trim().replace(/^https?:\/\/github\.com\//, "").replace(/\/+$/, "");
+      const token = $("syncTok").value.trim();
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return renderSyncSheet("Repo should look like owner/name.");
+      if (!token) return renderSyncSheet("Paste the token first.");
+      localStorage.setItem(SYNC_CFG, JSON.stringify({ repo, token }));
+      con.disabled = true; con.textContent = "Connecting…";
+      await syncNow();
+      if (sync.err) { const m = sync.err; localStorage.removeItem(SYNC_CFG); sync.err = null; paintSync(); renderSyncSheet(m); }
+      else { renderSyncSheet(); showToast("Watchlists synced"); }
+    };
+  }
+  function openSync() { $("syncSheet").hidden = false; renderSyncSheet(); }
+  function closeSync() { $("syncSheet").hidden = true; }
   function scanStamp(scan) { return scan.last_run || (state.data && state.data.generated_at) || ""; }
   // On each data load, refresh the cached snapshot for any watched ticker that
   // appears in the newest scan (membership is kept regardless).
@@ -390,6 +625,7 @@
     renderTabs();
     resetControlsForScan();
     render();
+    queueSync(300);   // pull the other device's changes (and push refreshed rows)
   }
 
   // ---- helpers ----
@@ -681,6 +917,7 @@
         "Your " + label + " watchlist is empty.<br>Open the <b>" + label +
         " Strategy</b> tab and tap the ☆ next to a stock to add it here.</div>";
       $("hint").textContent = "";
+      pinHeader();
       return;
     }
 
@@ -747,7 +984,32 @@
     $("hint").textContent = entries.length
       ? (isWL ? "Tap ★ to remove · tap a row for details" : "Tap ☆ to watch · tap a row for details")
       : "";
+    pinHeader();
   }
+
+  // ---- pinned column titles (see .stickhead) ----
+  function pinHeader() {
+    const sh = $("stickHead"), wrap = $("tableWrap");
+    const real = $("table").querySelector("table");
+    if (!real) { sh.hidden = true; sh.innerHTML = ""; wrap.style.marginTop = ""; return; }
+    const ths = [...real.tHead.rows[0].cells];
+    const widths = ths.map(th => th.getBoundingClientRect().width);
+    sh.innerHTML = '<table style="width:' + real.getBoundingClientRect().width + 'px"><colgroup>' +
+      widths.map(w => '<col style="width:' + w + 'px">').join("") + "</colgroup>" +
+      real.tHead.outerHTML + "</table>";
+    sh.hidden = false;
+    // Stack the pinned bits: tab strip right under the header (its CSS top was a
+    // guess that let the header cover half the pills), titles right under the tabs.
+    const header = document.querySelector("header"), tabs = $("tabs");
+    tabs.style.top = header.offsetHeight + "px";
+    sh.style.top = (header.offsetHeight + tabs.offsetHeight) + "px";
+    // Overlay the real header row (same size), so nothing moves at rest.
+    wrap.style.marginTop = -sh.offsetHeight + "px";
+    sh.querySelectorAll("th").forEach((th, i) => th.onclick = () => ths[i].click());
+    sh.scrollLeft = wrap.scrollLeft;
+  }
+  $("tableWrap").addEventListener("scroll", () => { $("stickHead").scrollLeft = $("tableWrap").scrollLeft; }, { passive: true });
+  window.addEventListener("resize", () => { if (state.data) pinHeader(); });
 
   // ---- fundamentals dashboard (Oversold names) ----
   // A scan can show the charts view when it carries fundamentals.
@@ -1339,7 +1601,14 @@
   });
   $("dClose").addEventListener("click", closeDetail);
   $("sheetBackdrop").addEventListener("click", closeDetail);
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDetail(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeDetail(); closeSync(); } });
+  $("syncBtn").addEventListener("click", openSync);
+  $("syncClose").addEventListener("click", closeSync);
+  $("syncBackdrop").addEventListener("click", closeSync);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && state.data) queueSync(300);
+  });
+  paintSync();
 
   // ---- boot ----
   loadData(false);
