@@ -189,6 +189,18 @@
     .why .whybar span{display:block;height:100%;background:#3fb37f;border-radius:3px;}
     .why .whyd{font-size:.78rem;color:var(--muted);line-height:1.45;margin-bottom:.15rem;}
     .why .signals{margin-top:.35rem;}
+    .mv{font-size:.7rem;font-weight:700;white-space:nowrap;}
+    .mv.new{background:rgba(255,207,77,.16);color:#ffcf4d;border-radius:.35rem;padding:.05rem .4rem;letter-spacing:.3px;}
+    .mv.up{color:var(--yes);} .mv.down{color:var(--no);} .mv.same{color:var(--muted);}
+    .dropped{font-size:.75rem;color:var(--muted);padding:.7rem .9rem 1.2rem;line-height:2;}
+    .dropped b{color:var(--text);font-weight:600;margin-right:.3rem;}
+    .dropped .dl{display:inline-block;background:var(--panel);border:1px solid var(--border);color:var(--text);
+      border-radius:.45rem;padding:.1rem .5rem;margin:0 .3rem .1rem 0;font-size:.75rem;font-weight:600;line-height:1.6;cursor:pointer;}
+    .dropped .dl span{color:var(--muted);font-weight:500;}
+    .dropped .dl.off{cursor:default;opacity:.75;}
+    .whylast{font-size:.8rem;background:var(--panel);border:1px solid var(--border);border-radius:.6rem;
+      padding:.45rem .7rem;margin:.2rem 0 .1rem;color:var(--muted);}
+    .whylast b{color:#ffcf4d;}
     .topwatch.on{background:rgba(255,207,77,.16);border-color:rgba(255,207,77,.45);color:#ffcf4d;}
     /* watchlist sync */
     .hbtn .dot{display:inline-block;width:.45rem;height:.45rem;border-radius:50%;margin-left:.35rem;
@@ -304,6 +316,7 @@
 
   <div class="stickhead" id="stickHead" hidden></div>
   <div class="tablewrap" id="tableWrap"><div id="table"></div></div>
+  <div id="dropped"></div>
 
   <div class="sheet" id="sheet" hidden>
     <div class="sheet-backdrop" id="sheetBackdrop"></div>
@@ -627,7 +640,7 @@
   function applyData(data, offline) {
     state.data = data;
     const top = buildTopScan(data);
-    if (top) data.scans.top = top;
+    if (top) { attachPrevious(top, data.previous); data.scans.top = top; }
     const avail = STRATEGY_DEFS.map(d => d.key).filter(k => data.scans[k]);
     if (!state.scanKey || !data.scans[state.scanKey]) {
       state.scanKey = top ? "top" : avail[0] || Object.keys(data.scans)[0];
@@ -721,15 +734,58 @@
     return {
       isTop: true, title: "Top 10 — best buys across all three strategies",
       last_run: tr.last_run, score_field: TOP_SF, rows,
-      columns: ["Ticker", "Name", TOP_SF, "Trend Score (0-4)", "Weeks in Signal", "Quality (of known criteria)",
+      columns: ["Ticker", "Name", TOP_SF, MOVE_COL, "Trend Score (0-4)", "Weeks in Signal", "Quality (of known criteria)",
                 "% Below ATH", "Accumulation Score (0-4)", "Analyst Upside %", "Market", "Sector", "Price"],
       legend: [
         ["Who's eligible", "Any share whose weekly trend signal is BUY (short-term averages above the long-term ones). A share on SELL never makes the list."],
         [TOP_SF, "Each strategy adds a score from 0 to 1, and the three are added up. Trend: freshness score ÷ 4, so a BUY that began in the last 2 weeks adds 1. Quality: the share of Oversold Quality checks passed, out of those with data (0 if the share isn't on the Oversold list, i.e. not far enough below its all-time high). Accumulation: the 150 scan's score ÷ 4."],
         ["Rank", "Highest combined score first. Ties go to better quality, then a fresher BUY, then further below the all-time high. The rank is across all markets; the UK/US switch shows the top 10 within one market."],
+        [MOVE_COL, "Compared with last week's scan, ranked the same way. NEW = not in last week's top 10 for the market you're viewing; ▲/▼ = places gained or lost. Shares that dropped out are listed under the table — tap one to see why."],
         ["Why it helps", "A share near the top is a decent business, well off its high, whose weekly trend has just turned up while buyers quietly accumulate. It's a research shortlist, not a recommendation — not investment advice."],
       ],
     };
+  }
+
+  // Last week's Top 10: results.json carries "previous" = last week's inputs for the
+  // shares then on a BUY ({ticker: [trend score, accumulation, quality "a/n", % below
+  // ATH, market]}). Rebuilt into scan-shaped rows and ranked by the same buildTopScan.
+  const MOVE_COL = "vs Last Week";
+  function attachPrevious(top, prev) {
+    if (!prev || !prev.rows) return;
+    const trend = [], broad = [], oversold = [];
+    for (const [t, v] of Object.entries(prev.rows)) {
+      const [ts, acc, q, ath, mkt] = v;
+      trend.push({ Ticker: t, Signal: "BUY", "Trend Score (0-4)": ts, Market: mkt });
+      if (acc !== null && acc !== undefined) broad.push({ Ticker: t, "Accumulation Score (0-4)": acc });
+      if (q) oversold.push({ Ticker: t, "Quality (of known criteria)": q, "% Below ATH": ath });
+    }
+    const p = buildTopScan({ scans: { trend: { rows: trend }, broad: { rows: broad }, oversold: { rows: oversold } } });
+    top.prev = { rows: p.rows, rank: new Map(p.rows.map(r => [r.Ticker, r.Rank])), when: prev.last_run || prev.generated_at };
+    // Sortable move: places gained (new entries sort first).
+    for (const r of top.rows) {
+      const was = top.prev.rank.get(r.Ticker);
+      r[MOVE_COL] = was ? was - r.Rank : 999;
+    }
+  }
+  // Last week's top 10 for a market view ("All", "UK", "US").
+  function prevTopList(top, market) {
+    return top.prev ? top.prev.rows.filter(r => market === "All" || r.Market === market).slice(0, TOP_N) : [];
+  }
+  function moveHTML(top, r, market) {
+    if (!top.prev) return '<span class="muted">—</span>';
+    const was = top.prev.rank.get(r.Ticker);
+    if (!prevTopList(top, market).some(x => x.Ticker === r.Ticker)) {
+      return '<span class="mv new" title="Not in last week\'s top ' + TOP_N +
+        (was ? " (was #" + was + ")" : " (wasn't on a BUY)") + '">NEW</span>';
+    }
+    const d = was - r.Rank;
+    return d > 0 ? '<span class="mv up" title="Was #' + was + '">▲ ' + d + "</span>"
+      : d < 0 ? '<span class="mv down" title="Was #' + was + '">▼ ' + (-d) + "</span>"
+      : '<span class="mv same" title="Same place as last week">=</span>';
+  }
+  function shortDate(s) {
+    const d = new Date(String(s || "").replace(" ", "T"));
+    return isNaN(d) ? String(s || "") : d.toLocaleDateString([], { day: "numeric", month: "short" });
   }
 
   // Score pill colour. Generic scores colour by share of the maximum; the Trend
@@ -970,12 +1026,36 @@
     const isExit = (e) => trend && isWL && !e.stale && e.r.Signal === "SELL" && e.r["Weeks in Signal"] <= TREND_FRESH_WEEKS;
 
     // count line
+    $("dropped").innerHTML = "";
     if (scan.isTop) {
       const pool = state.market === "All" ? scan.rows.length : scan.rows.filter(r => r.Market === state.market).length;
-      $("count").textContent = state.query.trim()
+      const searching = !!state.query.trim();
+      let newN = 0;
+      if (scan.prev && !searching) {
+        const before = prevTopList(scan, state.market);
+        const now = new Set(entries.map(e => e.r.Ticker));
+        newN = entries.filter(e => !before.some(x => x.Ticker === e.r.Ticker)).length;
+        // Shares that left this view's top 10 since last week, and where they are now.
+        const gone = before.filter(x => !now.has(x.Ticker));
+        if (gone.length) {
+          const byT = new Map(scan.rows.map(r => [r.Ticker, r]));
+          $("dropped").innerHTML = '<div class="dropped"><b>Left the top ' + TOP_N + " since " + esc(shortDate(scan.prev.when)) + ":</b> " +
+            gone.map(x => {
+              const cur = byT.get(x.Ticker);
+              return cur
+                ? '<button class="dl" data-t="' + esc(x.Ticker) + '">' + esc(x.Ticker) + " <span>was #" + x.Rank + ", now #" + cur.Rank + "</span></button>"
+                : '<span class="dl off">' + esc(x.Ticker) + " <span>was #" + x.Rank + ", now off a BUY</span></span>";
+            }).join("") + "</div>";
+          $("dropped").querySelectorAll("button.dl").forEach(b => b.onclick = () =>
+            openTopDetail({ r: byT.get(b.getAttribute("data-t")), stale: false }));
+        }
+      }
+      $("count").textContent = searching
         ? entries.length + " match" + (entries.length === 1 ? "" : "es") + " among " + scan.rows.length + " BUY signals (rank shown by each)"
         : "Best " + entries.length + " of " + pool + (state.market === "All" ? "" : " " + state.market) +
-          " shares on a weekly BUY, ranked on all three strategies" + (scan.last_run ? "  ·  scan run " + scan.last_run : "");
+          " shares on a weekly BUY, ranked on all three strategies" +
+          (scan.prev ? "  ·  " + newN + " new since " + shortDate(scan.prev.when) : "") +
+          (scan.last_run ? "  ·  scan run " + scan.last_run : "");
     } else if (isWL) {
       const total = Object.keys(wlFor(state.scanKey)).length;
       const staleN = entries.filter(e => e.stale).length;
@@ -1025,6 +1105,8 @@
         let inner;
         if (i === 0 && scan.isTop) {
           inner = '<span class="tkcell"><span class="rank">' + e.r.Rank + "</span>" + esc(e.r.Ticker) + "</span>";
+        } else if (c === MOVE_COL && scan.isTop) {
+          inner = moveHTML(scan, e.r, state.market);
         } else if (i === 0) {
           const tkr = e.r.Ticker;
           const watched = isWatched(state.scanKey, tkr);
@@ -1477,7 +1559,17 @@
       '<div class="whybar"><span style="width:' + Math.round(part * 100) + '%"></span></div>' +
       '<div class="whyd">' + detail + "</div>" + (chips ? '<div class="signals">' + chips + "</div>" : "") + "</div>";
     const p = r._parts;
-    let html = '<div class="sec-title">Why it\'s here</div>';
+    let html = "";
+    if (top.prev) {
+      const was = top.prev.rank.get(r.Ticker), inTop = prevTopList(top, "All").some(x => x.Ticker === r.Ticker);
+      const since = " (scan of " + esc(shortDate(top.prev.when)) + ")";
+      html += '<div class="whylast">' + (!was ? "<b>New on a BUY</b>: it wasn't on a weekly BUY last week" + since
+        : !inTop ? "<b>New to the top " + TOP_N + "</b>: it was #" + was + " last week" + since
+        : was === r.Rank ? "Same place as last week: #" + was + since
+        : "Last week #" + was + " → now #" + r.Rank + " (" + (was > r.Rank ? "up " + (was - r.Rank) : "down " + (r.Rank - was)) + ")" + since) +
+        "</div>";
+    }
+    html += '<div class="sec-title">Why it\'s here</div>';
     // Trend
     const wk = r["Weeks in Signal"];
     html += row("Trend · weekly BUY", p.trend,
