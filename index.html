@@ -179,6 +179,17 @@
       padding:.5rem .85rem;font-size:.85rem;font-weight:600;cursor:pointer;text-decoration:none;}
     .actbtn:active{background:var(--panel2);}
     .acthint{font-size:.72rem;color:var(--muted);margin:.1rem 0 .2rem;}
+    /* Top 10 */
+    .rank{display:inline-block;min-width:1.35rem;margin-right:.35rem;padding:.05rem .25rem;border-radius:.35rem;
+      background:var(--panel2);color:#dbe8fa;text-align:center;font-size:.72rem;font-weight:700;}
+    .why{background:var(--panel);border:1px solid var(--border);border-radius:.6rem;padding:.55rem .7rem;margin:.45rem 0;}
+    .why .whyh{display:flex;justify-content:space-between;font-size:.82rem;font-weight:650;}
+    .why .whyh b{font-variant-numeric:tabular-nums;}
+    .why .whybar{height:6px;background:var(--mtrack,rgba(255,255,255,.08));border-radius:3px;margin:.35rem 0;overflow:hidden;}
+    .why .whybar span{display:block;height:100%;background:#3fb37f;border-radius:3px;}
+    .why .whyd{font-size:.78rem;color:var(--muted);line-height:1.45;margin-bottom:.15rem;}
+    .why .signals{margin-top:.35rem;}
+    .topwatch.on{background:rgba(255,207,77,.16);border-color:rgba(255,207,77,.45);color:#ffcf4d;}
     /* watchlist sync */
     .hbtn .dot{display:inline-block;width:.45rem;height:.45rem;border-radius:50%;margin-left:.35rem;
       vertical-align:middle;background:rgba(255,255,255,.35);}
@@ -615,9 +626,12 @@
 
   function applyData(data, offline) {
     state.data = data;
+    const top = buildTopScan(data);
+    if (top) data.scans.top = top;
     const avail = STRATEGY_DEFS.map(d => d.key).filter(k => data.scans[k]);
     if (!state.scanKey || !data.scans[state.scanKey]) {
-      state.scanKey = avail[0] || Object.keys(data.scans)[0];
+      state.scanKey = top ? "top" : avail[0] || Object.keys(data.scans)[0];
+      state.tabType = "strategy";
     }
     refreshWatchlistSnapshots();
     $("dataAge").innerHTML = (offline ? '<span class="warn">Offline · </span>' : "") +
@@ -670,9 +684,58 @@
   const isTrendScan = (scan) => scan.columns.includes("Signal") && scan.columns.includes("Weeks in Signal");
   const TREND_FRESH_WEEKS = 4;   // matches the scanner's Fresh Buys / Fresh Sells sheets
 
+  // ---- Top 10: the best buys across all three strategies (built here, in the app) ----
+  // Eligible: any share whose weekly trend signal is BUY. Each strategy adds 0-1:
+  // trend freshness score / 4, quality checks passed as a share of those with data
+  // (0 if it isn't on the Oversold list), accumulation score / 4. Combined 0-3.
+  const TOP_N = 10;
+  const TOP_SF = "Combined (0-3)";
+  function qualityRatio(o) {
+    const m = o && String(o["Quality (of known criteria)"] || "").match(/^(\d+)\s*\/\s*(\d+)$/);
+    return m && +m[2] ? +m[1] / +m[2] : 0;
+  }
+  function buildTopScan(data) {
+    const S = data.scans, tr = S.trend;
+    if (!tr) return null;
+    const bBy = new Map((S.broad ? S.broad.rows : []).map(r => [r.Ticker, r]));
+    const oBy = new Map((S.oversold ? S.oversold.rows : []).map(r => [r.Ticker, r]));
+    const rows = [];
+    for (const t of tr.rows) {
+      const ts = t["Trend Score (0-4)"];
+      if (t.Signal !== "BUY" || typeof ts !== "number") continue;
+      const b = bBy.get(t.Ticker), o = oBy.get(t.Ticker);
+      const bs = b && typeof b["Accumulation Score (0-4)"] === "number" ? b["Accumulation Score (0-4)"] : null;
+      const parts = { trend: ts / 4, qual: qualityRatio(o), acc: (bs || 0) / 4 };
+      rows.push(Object.assign({}, b || {}, o || {}, t, {
+        [TOP_SF]: Math.round((parts.trend + parts.qual + parts.acc) * 100) / 100,
+        "Accumulation Score (0-4)": bs,
+        "Quality (of known criteria)": o ? o["Quality (of known criteria)"] : null,
+        _parts: parts, _in: { broad: !!b, oversold: !!o },
+      }));
+    }
+    // Ties: better quality, then a fresher signal, then further below the all-time high.
+    rows.sort((x, y) => y[TOP_SF] - x[TOP_SF] || y._parts.qual - x._parts.qual ||
+      y["Trend Score (0-4)"] - x["Trend Score (0-4)"] || (y["% Below ATH"] || 0) - (x["% Below ATH"] || 0) ||
+      String(x.Ticker).localeCompare(String(y.Ticker)));
+    rows.forEach((r, i) => { r.Rank = i + 1; });
+    return {
+      isTop: true, title: "Top 10 — best buys across all three strategies",
+      last_run: tr.last_run, score_field: TOP_SF, rows,
+      columns: ["Ticker", "Name", TOP_SF, "Trend Score (0-4)", "Weeks in Signal", "Quality (of known criteria)",
+                "% Below ATH", "Accumulation Score (0-4)", "Analyst Upside %", "Market", "Sector", "Price"],
+      legend: [
+        ["Who's eligible", "Any share whose weekly trend signal is BUY (short-term averages above the long-term ones). A share on SELL never makes the list."],
+        [TOP_SF, "Each strategy adds a score from 0 to 1, and the three are added up. Trend: freshness score ÷ 4, so a BUY that began in the last 2 weeks adds 1. Quality: the share of Oversold Quality checks passed, out of those with data (0 if the share isn't on the Oversold list, i.e. not far enough below its all-time high). Accumulation: the 150 scan's score ÷ 4."],
+        ["Rank", "Highest combined score first. Ties go to better quality, then a fresher BUY, then further below the all-time high. The rank is across all markets; the UK/US switch shows the top 10 within one market."],
+        ["Why it helps", "A share near the top is a decent business, well off its high, whose weekly trend has just turned up while buyers quietly accumulate. It's a research shortlist, not a recommendation — not investment advice."],
+      ],
+    };
+  }
+
   // Score pill colour. Generic scores colour by share of the maximum; the Trend
   // score is a freshness scale, so only SELL (0) is red and fresh buys (3-4) green.
   function scorePillClass(v, scoreField, sMax) {
+    if (scoreField === TOP_SF) return v >= 2 ? "s-hi" : v >= 1.5 ? "s-mid" : "s-lo";
     if (scoreField.startsWith("Trend Score")) return v === 0 ? "s-lo" : v >= 3 ? "s-hi" : "s-mid";
     const ratio = sMax ? v / sMax : 0;
     return ratio >= 0.66 ? "s-hi" : ratio <= 0.33 ? "s-lo" : "s-mid";
@@ -690,7 +753,12 @@
       return '<span class="muted">—</span>';
     }
     if (col === scoreField && typeof v === "number") {
-      return '<span class="pill ' + scorePillClass(v, scoreField, sMax) + '">' + v + "</span>";
+      return '<span class="pill ' + scorePillClass(v, scoreField, sMax) + '">' +
+        (scoreField === TOP_SF ? v.toFixed(2) : v) + "</span>";
+    }
+    // The Top 10 table also shows the other strategies' 0-4 scores as pills.
+    if (scoreField === TOP_SF && typeof v === "number" && /\(0-4\)$/.test(col)) {
+      return '<span class="pill ' + scorePillClass(v, col, 4) + '">' + v + "</span>";
     }
     if (typeof v === "number") {
       if (isCapCol(col)) return fmtCap(v);
@@ -704,6 +772,7 @@
   function renderTabs() {
     const tabs = $("tabs");
     tabs.innerHTML = "";
+    if (state.data.scans.top) addTab(tabs, "🏆 Top " + TOP_N, "strategy", "top", null, false);
     for (const def of STRATEGY_DEFS) {
       if (!state.data.scans[def.key]) continue;
       // strategy tab
@@ -729,7 +798,7 @@
     const star = isWL ? "★ " : "";
     const small = isWL ? '<small class="wl">' + star + count + "</small>"
                        : "<small>" + count + "</small>";
-    b.innerHTML = label + " " + small;
+    b.innerHTML = count === null ? label : label + " " + small;
     b.onclick = () => {
       state.scanKey = key; state.tabType = type;
       resetControlsForScan(); render(); renderTabs();
@@ -785,6 +854,10 @@
       }
     }
     applyTrendDefaults(scan);
+    if (scan.isTop) {   // ranked list: no score floor, rank order
+      state.minScore = 0; state.sortCol = "Rank"; state.sortDir = "asc";
+      $("scoreWrap").style.display = "none";
+    }
   }
 
   // Sort, score filter and switch state for the Trend tabs. The fresh views and
@@ -856,6 +929,9 @@
       if (typeof sv === "number" && sv < state.minScore) return false;
       return true;
     });
+    // Top 10: the ten best-ranked (in the chosen market). A search looks through
+    // every BUY share instead, so you can see where any share ranks.
+    if (scan.isTop && !q) entries = entries.sort((A, B) => A.r.Rank - B.r.Rank).slice(0, TOP_N);
 
     // Ties (e.g. many crosses in the same week) go to the widest gap between the lines.
     const tie = trend ? (A, B) => Math.abs(B.r["Separation %"] || 0) - Math.abs(A.r["Separation %"] || 0) : () => 0;
@@ -884,7 +960,7 @@
     // its own scan: Below ATH + Analyst Upside for Oversold, Signal/Weeks/Separation
     // for Trend), then the rest.
     const front = ["Ticker", "Name", sf, "% Below ATH", "Analyst Upside %", "Signal", "Weeks in Signal", "Separation %"];
-    cols = [...front.filter(c => cols.includes(c)), ...cols.filter(c => !front.includes(c))];
+    if (!scan.isTop) cols = [...front.filter(c => cols.includes(c)), ...cols.filter(c => !front.includes(c))];
 
     const entries = currentRows();
     const byTkr = {};
@@ -894,7 +970,13 @@
     const isExit = (e) => trend && isWL && !e.stale && e.r.Signal === "SELL" && e.r["Weeks in Signal"] <= TREND_FRESH_WEEKS;
 
     // count line
-    if (isWL) {
+    if (scan.isTop) {
+      const pool = state.market === "All" ? scan.rows.length : scan.rows.filter(r => r.Market === state.market).length;
+      $("count").textContent = state.query.trim()
+        ? entries.length + " match" + (entries.length === 1 ? "" : "es") + " among " + scan.rows.length + " BUY signals (rank shown by each)"
+        : "Best " + entries.length + " of " + pool + (state.market === "All" ? "" : " " + state.market) +
+          " shares on a weekly BUY, ranked on all three strategies" + (scan.last_run ? "  ·  scan run " + scan.last_run : "");
+    } else if (isWL) {
       const total = Object.keys(wlFor(state.scanKey)).length;
       const staleN = entries.filter(e => e.stale).length;
       const exitN = entries.filter(isExit).length;
@@ -941,7 +1023,9 @@
         if (c === "Name") cls += " name";
         if (c === sf) cls += " score";
         let inner;
-        if (i === 0) {
+        if (i === 0 && scan.isTop) {
+          inner = '<span class="tkcell"><span class="rank">' + e.r.Rank + "</span>" + esc(e.r.Ticker) + "</span>";
+        } else if (i === 0) {
           const tkr = e.r.Ticker;
           const watched = isWatched(state.scanKey, tkr);
           inner = '<span class="tkcell"><span class="star ' + (watched ? "on" : "") +
@@ -981,9 +1065,9 @@
     document.querySelectorAll("tbody tr[data-idx]").forEach(tr => {
       tr.onclick = () => openDetail(entries[+tr.getAttribute("data-idx")]);
     });
-    $("hint").textContent = entries.length
-      ? (isWL ? "Tap ★ to remove · tap a row for details" : "Tap ☆ to watch · tap a row for details")
-      : "";
+    $("hint").textContent = !entries.length ? ""
+      : scan.isTop ? "Tap a row to see why it's here · a research shortlist, not advice"
+      : isWL ? "Tap ★ to remove · tap a row for details" : "Tap ☆ to watch · tap a row for details";
     pinHeader();
   }
 
@@ -1323,7 +1407,130 @@
   }
 
   // ---- detail sheet ----
+  // Pieces shared by the strategy detail and the Top 10 detail.
+  // Per-stock actions: copy a search-friendly symbol (for Trading 212's search)
+  // and a TradingView chart link (same mapping as My Dashboard: Yahoo's "VOD.L" ->
+  // "LSE:VOD", class shares "BRK-B" -> "BRK.B").
+  function actionsHTML(r) {
+    const clean = (r.Ticker || "").split(".")[0];
+    const t = r.Ticker || "";
+    const tvSym = /\.L$/.test(t) ? "LSE:" + t.slice(0, -2).replace(/-/g, ".") : t.replace(/-/g, ".");
+    const tvurl = "https://www.tradingview.com/chart/?symbol=" + encodeURIComponent(tvSym);
+    return '<div class="actions">' +
+      '<button class="actbtn" id="dCopy" data-copy="' + esc(clean) + '">⧉ Copy ' + esc(clean) + "</button>" +
+      '<a class="actbtn" href="' + esc(tvurl) + '" target="_blank" rel="noopener">Chart ↗</a>' +
+      "</div>" +
+      '<div class="acthint">Copy → paste into Trading 212 search · Chart opens TradingView</div>';
+  }
+  const RIBBON_SLOT = '<div class="sec-title">Weekly trend · last 2 years</div>' +
+    '<div class="rib" id="dRib"><div class="ribmsg">Loading chart…</div></div>';
+  function fillRibbon(trendScan, r) {
+    const ribMsg = t => '<div class="ribmsg">' + t + "</div>";
+    loadCharts(trendScan).then(d => {
+      const el = $("dBody").querySelector("#dRib");
+      if (!el || $("dTk").textContent !== (r.Ticker || "")) return;   // sheet moved on meanwhile
+      const ch = d.rows && d.rows[r.Ticker];
+      if (!ch) { el.innerHTML = ribMsg("No chart for this share (not enough weekly history)."); return; }
+      el.innerHTML = ribbonHTML(ch);
+      wireRibbon(el, ch);
+    }).catch(() => {
+      const el = $("dBody").querySelector("#dRib");
+      if (el) el.innerHTML = ribMsg("Chart unavailable — needs a connection the first time.");
+    });
+  }
+  function askBoxHTML(r) {
+    return '<div class="askbox"><div class="sec-title">Ask Claude</div>' +
+      '<div class="askhint">Copies a prompt (with this stock\'s data) and opens Claude — paste &amp; send.</div>' +
+      '<div class="askchips">' +
+      ASK_QUESTIONS.map((qq, i) => (qq.onlyFor && !qq.onlyFor.includes(state.scanKey)) ||
+        (qq.hideFor && qq.hideFor.includes(state.scanKey)) ||
+        (qq.needs && (r[qq.needs] === null || r[qq.needs] === undefined)) ? "" :
+        '<button class="askchip" data-q="' + i + '">' + qq.icon + " " + esc(qq.label) + "</button>").join("") +
+      "</div></div>";
+  }
+  function wireDetailCommon(r, scan) {
+    const cp = $("dBody").querySelector("#dCopy");
+    if (cp) cp.onclick = () => copyText(cp.getAttribute("data-copy"));
+    $("dBody").querySelectorAll(".askchip").forEach(el => el.onclick = () => {
+      askClaude(buildAskPrompt(r, scan, ASK_QUESTIONS[+el.getAttribute("data-q")].q));
+    });
+  }
+  function sigChip(v, label) {
+    const truthy = v === true || v === 1 || v === "TRUE" || v === "True";
+    const falsy  = v === false || v === 0 || v === "FALSE" || v === "False";
+    return '<span class="sig ' + (truthy ? "pass" : falsy ? "fail" : "unk") + '">' +
+      (truthy ? "✓" : falsy ? "✗" : "—") + " " + esc(label) + "</span>";
+  }
+
+  // Top 10 detail: why the share made the list, one row per strategy.
+  function openTopDetail(entry) {
+    const r = entry.r, S = state.data.scans, top = S.top;
+    $("dTk").textContent = r.Ticker || "";
+    $("dNm").textContent = r.Name || "";
+    const bits = ["Market", "Sector", "Sub-Industry"].map(k => r[k]).filter(v => v && String(v).trim());
+    $("dSub").innerHTML = bits.map(b => '<span class="badge">' + esc(b) + "</span>").join("") +
+      '<span class="bigscore ' + scorePillClass(r[TOP_SF], TOP_SF) + '">#' + r.Rank + " · " +
+      r[TOP_SF].toFixed(2) + " of 3</span>";
+
+    const row = (label, part, detail, chips) =>
+      '<div class="why"><div class="whyh"><span>' + label + '</span><b>+' + part.toFixed(2) + "</b></div>" +
+      '<div class="whybar"><span style="width:' + Math.round(part * 100) + '%"></span></div>' +
+      '<div class="whyd">' + detail + "</div>" + (chips ? '<div class="signals">' + chips + "</div>" : "") + "</div>";
+    const p = r._parts;
+    let html = '<div class="sec-title">Why it\'s here</div>';
+    // Trend
+    const wk = r["Weeks in Signal"];
+    html += row("Trend · weekly BUY", p.trend,
+      "BUY for " + wk + (wk === 1 ? " week" : " weeks") + (r["Last Cross"] ? " (since the week of " + esc(r["Last Cross"]) + ")" : "") +
+      " · freshness " + r["Trend Score (0-4)"] + " of 4" +
+      (typeof r["Separation %"] === "number" ? " · gap +" + r["Separation %"] + "%" : ""),
+      sigChip(r["Long Ribbon Rising?"], "Long-term average rising") + sigChip(r["Momentum Building?"], "Momentum building"));
+    // Quality (Oversold list)
+    html += r._in.oversold
+      ? row("Oversold · quality", p.qual,
+          esc(r["Quality (of known criteria)"]) + " quality checks passed (of those with data)" +
+          (typeof r["% Below ATH"] === "number" ? " · " + r["% Below ATH"] + "% below its all-time high" : "") +
+          (typeof r["Analyst Upside %"] === "number" ? " · analysts' average target " + (r["Analyst Upside %"] >= 0 ? "+" : "") + r["Analyst Upside %"] + "%" : ""), "")
+      : row("Oversold · quality", 0, "Not on the Oversold Quality list this week, so no quality points.", "");
+    // Accumulation (150)
+    const ud = r["Up/Down Vol Ratio"];
+    html += r._in.broad
+      ? row("150 · accumulation", p.acc, r["Accumulation Score (0-4)"] + " of 4 accumulation checks",
+          sigChip(r["MA Turned Up?"], "150-day average turned up") + sigChip(r["Range-Bound?"], "Range-bound") +
+          sigChip(typeof ud === "number" ? ud >= 1.3 : null, "Up/down volume ≥ 1.3×") + sigChip(r["OBV Rising?"], "OBV rising"))
+      : row("150 · accumulation", 0, "Not in the 150 scan this week.", "");
+
+    // Watch it in any of the strategy lists it's in.
+    const lists = STRATEGY_DEFS.filter(d => S[d.key] && S[d.key].rows.some(x => x.Ticker === r.Ticker));
+    html += '<div class="sec-title">Watch it</div><div class="syncrow">' +
+      lists.map(d => {
+        const on = isWatched(d.key, r.Ticker);
+        return '<button class="actbtn topwatch' + (on ? " on" : "") + '" data-k="' + d.key + '">' +
+          (on ? "★ " : "☆ ") + esc(d.label) + " Watchlist</button>";
+      }).join("") + "</div>";
+
+    html += actionsHTML(r);
+    const ribbon = S.trend && S.trend.chart_file;
+    if (ribbon) html += RIBBON_SLOT;
+    html += askBoxHTML(r);
+    html += '<details class="method"><summary>How the Top 10 is worked out</summary><dl class="method">' +
+      top.legend.map(([f, d]) => "<dt>" + esc(f) + "</dt><dd>" + esc(d) + "</dd>").join("") + "</dl></details>";
+
+    $("dBody").innerHTML = html;
+    $("dBody").scrollTop = 0;
+    $("sheet").hidden = false;
+    if (ribbon) fillRibbon(S.trend, r);
+    $("dBody").querySelectorAll(".topwatch").forEach(b => b.onclick = () => {
+      const k = b.getAttribute("data-k"), sc = S[k];
+      toggleWatch(k, r.Ticker, sc.rows.find(x => x.Ticker === r.Ticker), scanStamp(sc));
+      renderTabs();
+      openTopDetail(entry);   // flip the button, keep the sheet open
+    });
+    wireDetailCommon(r, top);
+  }
+
   function openDetail(entry) {
+    if (state.data.scans[state.scanKey].isTop) return openTopDetail(entry);
     const r = entry.r;
     const scan = state.data.scans[state.scanKey];
     const sf = scan.score_field;
@@ -1359,35 +1566,15 @@
       html += '<div class="stalebanner">Not in the latest scan · data as of ' +
               esc(entry.asOf || "unknown") + "</div>";
     }
-    // per-stock actions: copy a search-friendly symbol (for Trading 212's search)
-    // and a TradingView chart link (same mapping as My Dashboard: Yahoo's "VOD.L" ->
-    // "LSE:VOD", class shares "BRK-B" -> "BRK.B").
-    const clean = (r.Ticker || "").split(".")[0];
-    const t = r.Ticker || "";
-    const tvSym = /\.L$/.test(t) ? "LSE:" + t.slice(0, -2).replace(/-/g, ".") : t.replace(/-/g, ".");
-    const tvurl = "https://www.tradingview.com/chart/?symbol=" + encodeURIComponent(tvSym);
-    html += '<div class="actions">' +
-      '<button class="actbtn" id="dCopy" data-copy="' + esc(clean) + '">⧉ Copy ' + esc(clean) + "</button>" +
-      '<a class="actbtn" href="' + esc(tvurl) + '" target="_blank" rel="noopener">Chart ↗</a>' +
-      "</div>" +
-      '<div class="acthint">Copy → paste into Trading 212 search · Chart opens TradingView</div>';
+    html += actionsHTML(r);
 
     // Trend scan: the blue/red average lines over two years (filled in once the series load).
     const ribbon = isTrendScan(scan) && scan.chart_file;
-    if (ribbon) {
-      html += '<div class="sec-title">Weekly trend · last 2 years</div>' +
-        '<div class="rib" id="dRib"><div class="ribmsg">Loading chart…</div></div>';
-    }
+    if (ribbon) html += RIBBON_SLOT;
 
     // Ask Claude: prepared questions that hand off to the user's Claude account.
     // Boxed so it reads as distinct from the in-app Numbers/Charts view below.
-    html += '<div class="askbox"><div class="sec-title">Ask Claude</div>' +
-      '<div class="askhint">Copies a prompt (with this stock\'s data) and opens Claude — paste &amp; send.</div>' +
-      '<div class="askchips">' +
-      ASK_QUESTIONS.map((qq, i) => (qq.onlyFor && !qq.onlyFor.includes(state.scanKey)) ||
-        (qq.hideFor && qq.hideFor.includes(state.scanKey)) ? "" :
-        '<button class="askchip" data-q="' + i + '">' + qq.icon + " " + esc(qq.label) + "</button>").join("") +
-      "</div></div>";
+    html += askBoxHTML(r);
 
     // Charts view is available for scans that carry fundamentals (Oversold).
     const canChart = scanHasFundamentals(scan);
@@ -1442,20 +1629,7 @@
     $("dBody").scrollTop = 0;
     $("sheet").hidden = false;
 
-    if (ribbon) {
-      const ribMsg = t => '<div class="ribmsg">' + t + "</div>";
-      loadCharts(scan).then(d => {
-        const el = $("dBody").querySelector("#dRib");
-        if (!el || $("dTk").textContent !== (r.Ticker || "")) return;   // sheet moved on meanwhile
-        const ch = d.rows && d.rows[r.Ticker];
-        if (!ch) { el.innerHTML = ribMsg("No chart for this share (not enough weekly history)."); return; }
-        el.innerHTML = ribbonHTML(ch);
-        wireRibbon(el, ch);
-      }).catch(() => {
-        const el = $("dBody").querySelector("#dRib");
-        if (el) el.innerHTML = ribMsg("Chart unavailable — needs a connection the first time.");
-      });
-    }
+    if (ribbon) fillRibbon(scan, r);
 
     const wb = $("dBody").querySelector("#dWatch");
     if (wb) wb.onclick = () => {
@@ -1463,11 +1637,7 @@
       renderTabs(); render();
       openDetail(entry);   // rebuild the sheet so the button label flips, keep it open
     };
-    const cp = $("dBody").querySelector("#dCopy");
-    if (cp) cp.onclick = () => copyText(cp.getAttribute("data-copy"));
-    $("dBody").querySelectorAll(".askchip").forEach(el => el.onclick = () => {
-      askClaude(buildAskPrompt(r, scan, ASK_QUESTIONS[+el.getAttribute("data-q")].q));
-    });
+    wireDetailCommon(r, scan);
     const vt = $("dBody").querySelector("#dViewToggle");
     if (vt) vt.querySelectorAll("button").forEach(b => b.onclick = () => {
       state.detailView = b.getAttribute("data-view");
@@ -1485,8 +1655,9 @@
     { icon: "🏢", label: "What they do", q: "Give me a plain-English overview of what this company actually does — its main products or services, how it makes money, roughly how big it is, and where it operates. Assume I'm not familiar with it." },
     { icon: "📰", label: "Latest news", q: "What's the latest news on this company, and what's driving the share price right now?" },
     // onlyFor / hideFor = strategy keys (state.scanKey) the chip is shown for / hidden on.
-    { icon: "🔀", label: "What's driving the trend?", onlyFor: ["trend"], q: "What's behind its current weekly trend signal (see above, including when it began) — company news, its sector, or the wider market — and does the trend look likely to persist or fade?" },
-    { icon: "📉", label: "Why so far down?", hideFor: ["trend"], q: "Why is it trading so far below its all-time high — is it cheap for a good reason (temporary sentiment) or a bad one (a structurally broken business)?" },
+    // needs = a field the share must have (Top 10 names off the Oversold list have no ATH gap).
+    { icon: "🔀", label: "What's driving the trend?", onlyFor: ["trend", "top"], q: "What's behind its current weekly trend signal (see above, including when it began) — company news, its sector, or the wider market — and does the trend look likely to persist or fade?" },
+    { icon: "📉", label: "Why so far down?", hideFor: ["trend"], needs: "% Below ATH", q: "Why is it trading so far below its all-time high — is it cheap for a good reason (temporary sentiment) or a bad one (a structurally broken business)?" },
     { icon: "⚖️", label: "Bull vs bear", q: "Give me the bull case and the bear case for this stock as an investment right now." },
     { icon: "📊", label: "Earnings & guidance", q: "Summarise the company's most recent earnings results and forward guidance, and how the market received them." },
     { icon: "🏁", label: "Competitors", q: "Who are this company's main competitors, and how does it compare with them on growth, margins and valuation?" },
@@ -1502,7 +1673,22 @@
     const sector = [r.Sector, r["Sub-Industry"]].filter(Boolean).join(" / ");
     const head = (r.Name || r.Ticker) + " (" + r.Ticker + ")" + (sector ? " — " + sector : "");
     const isOversold = scan.columns.includes("ROE %") || scan.columns.includes("% Below ATH");
-    if (isOversold) {
+    if (scan.isTop) {
+      lines.push("- Rank in my combined top list: #" + r.Rank + " (combined score " + r[TOP_SF].toFixed(2) + " of 3)");
+      add("Weekly trend signal", "Signal");
+      add("Weeks in this signal", "Weeks in Signal");
+      add("Signal began (week of)", "Last Cross");
+      add("Quality checks passed (of those with data)", "Quality (of known criteria)");
+      add("% below all-time high", "% Below ATH", "%");
+      add("Accumulation score (of 4)", "Accumulation Score (0-4)");
+      add("Price", "Price");
+      add("Trailing P/E", "Trailing P/E");
+      add("Forward P/E", "Forward P/E");
+      add("ROE", "ROE %", "%");
+      add("Revenue growth YoY", "Revenue Gr YoY %", "%");
+      add("Debt/Equity", "Debt/Equity");
+      add("Analyst upside", "Analyst Upside %", "%");
+    } else if (isOversold) {
       add("% below all-time high", "% Below ATH", "%");
       add("Quality score", "Quality (of known criteria)");
       add("Price", "Price");
@@ -1538,6 +1724,12 @@
 
   function buildAskPrompt(r, scan, question) {
     const isOversold = scan.columns.includes("ROE %") || scan.columns.includes("% Below ATH");
+    if (scan.isTop) {
+      return "I'm researching a stock from my personal combined stock screen, which ranks shares on three " +
+        "strategies at once: a weekly trend BUY signal (Guppy moving-average crossover), business quality for " +
+        "shares well below their all-time high, and early accumulation (150-day average, volume, OBV). " +
+        "Here's the data I already have:\n\n" + askContext(r, scan) + "\n\nQuestion: " + question;
+    }
     const screen = isOversold
       ? "oversold-quality (beaten-down but still fundamentally healthy)"
       : isTrendScan(scan)
