@@ -137,6 +137,8 @@
     .tkcell{display:inline-flex;align-items:center;gap:.25rem;}
     .staleflag{color:#ffd98a;margin-left:.25rem;font-size:.82em;}
     tbody tr.stale td:not(.sticky){opacity:.6;}
+    tbody tr.exitflag td.sticky{box-shadow:inset 3px 0 0 #e5889b;}
+    tbody tr.exitflag td{background:rgba(229,136,155,.07);}
     .tab small.wl{color:#ffcf4d;}
     /* watch toggle + stale banner in detail sheet */
     .watchbtn{display:inline-flex;align-items:center;gap:.4rem;margin:.4rem 0 .2rem;
@@ -239,8 +241,9 @@
   <div class="controls" id="controls" style="display:none">
     <input class="search" id="search" type="search" placeholder="Search ticker or name…" autocomplete="off" autocapitalize="characters">
     <div class="crow">
+      <div class="seg" id="trendView" style="display:none"></div>
       <div class="seg" id="market"></div>
-      <div class="scorewrap">
+      <div class="scorewrap" id="scoreWrap">
         <label id="scoreLabel">Score ≥</label>
         <input type="range" id="score" min="0" max="4" step="1" value="0">
         <span class="scoreval" id="scoreVal">0</span>
@@ -282,16 +285,18 @@
     "Analyst Upside %": "How far the analysts' average (mean) 12-month price target sits above today's price: (mean target price ÷ current price − 1) × 100, from Yahoo Finance's consensus. Positive = the average analyst target is above the current price (the quality score credits a positive upside). Blank if the stock has no analyst coverage.",
   };
 
-  // The two strategies, each with a paired user-curated watchlist. Only these
+  // The three strategies, each with a paired user-curated watchlist. Only these
   // scan keys are shown (the old defensive "watchlist" scan is no longer a tab).
   const STRATEGY_DEFS = [
     { key: "broad",    label: "150" },
     { key: "oversold", label: "Oversold" },
+    { key: "trend",    label: "Trend" },
   ];
 
   const state = {
     data: null,
-    scanKey: null,           // active strategy scan key: "broad" | "oversold"
+    trendView: "buys",       // Trend strategy tab: "buys" | "sells" | "all"
+    scanKey: null,           // active strategy scan key: "broad" | "oversold" | "trend"
     tabType: "strategy",     // "strategy" | "watchlist"
     minScore: 0,
     market: "All",
@@ -408,8 +413,22 @@
     return v.toLocaleString();
   }
 
+  // Weekly trend (GMMA) scan: identified by its Signal / Weeks in Signal columns.
+  const isTrendScan = (scan) => scan.columns.includes("Signal") && scan.columns.includes("Weeks in Signal");
+  const TREND_FRESH_WEEKS = 4;   // matches the scanner's Fresh Buys / Fresh Sells sheets
+
+  // Score pill colour. Generic scores colour by share of the maximum; the Trend
+  // score is a freshness scale, so only SELL (0) is red and fresh buys (3-4) green.
+  function scorePillClass(v, scoreField, sMax) {
+    if (scoreField.startsWith("Trend Score")) return v === 0 ? "s-lo" : v >= 3 ? "s-hi" : "s-mid";
+    const ratio = sMax ? v / sMax : 0;
+    return ratio >= 0.66 ? "s-hi" : ratio <= 0.33 ? "s-lo" : "s-mid";
+  }
+
   function cellHTML(col, v, scoreField, sMax) {
     if (v === null || v === undefined || v === "") return '<span class="muted">—</span>';
+    if (col === "Signal" && (v === "BUY" || v === "SELL"))
+      return '<span class="pill ' + (v === "BUY" ? "s-hi" : "s-lo") + '">' + v + "</span>";
     if (isBoolCol(col)) {
       const truthy = v === true || v === 1 || v === "TRUE" || v === "True";
       const falsy  = v === false || v === 0 || v === "FALSE" || v === "False";
@@ -418,9 +437,7 @@
       return '<span class="muted">—</span>';
     }
     if (col === scoreField && typeof v === "number") {
-      const ratio = sMax ? v / sMax : 0;
-      const cls = ratio >= 0.66 ? "s-hi" : ratio <= 0.33 ? "s-lo" : "s-mid";
-      return '<span class="pill ' + cls + '">' + v + "</span>";
+      return '<span class="pill ' + scorePillClass(v, scoreField, sMax) + '">' + v + "</span>";
     }
     if (typeof v === "number") {
       if (isCapCol(col)) return fmtCap(v);
@@ -442,6 +459,13 @@
       // paired watchlist tab
       const n = Object.keys(wlFor(def.key)).length;
       addTab(tabs, def.label + " Watchlist", "watchlist", def.key, n, true);
+    }
+    // Six tabs overflow a phone: keep the active one in view (scrolls the strip only).
+    const active = tabs.querySelector(".tab.active");
+    if (active) {
+      const t = tabs.getBoundingClientRect(), a = active.getBoundingClientRect();
+      if (a.left < t.left || a.right > t.right)
+        tabs.scrollLeft += a.left - t.left - (t.width - a.width) / 2;
     }
   }
 
@@ -491,6 +515,42 @@
     sl.max = sMax; sl.value = state.minScore;
     $("scoreVal").textContent = state.minScore;
     $("scoreLabel").textContent = (scan.score_field.includes("Quality") ? "Quality ≥" : "Score ≥");
+
+    // Trend strategy tab: Fresh buys | Fresh sells | All switch (fresh buys first).
+    const tv = $("trendView");
+    const trendTab = isTrendScan(scan) && state.tabType === "strategy";
+    tv.style.display = trendTab ? "" : "none";
+    tv.innerHTML = "";
+    if (trendTab) {
+      state.trendView = "buys";
+      for (const [v, label] of [["buys", "Fresh buys"], ["sells", "Fresh sells"], ["all", "All signals"]]) {
+        const b = document.createElement("button");
+        b.textContent = label;
+        b.dataset.v = v;
+        b.onclick = () => { state.trendView = v; applyTrendDefaults(scan); render(); };
+        tv.appendChild(b);
+      }
+    }
+    applyTrendDefaults(scan);
+  }
+
+  // Sort, score filter and switch state for the Trend tabs. The fresh views and
+  // the Trend watchlist list the most recent signal changes first; "All" ranks
+  // by score with no score floor.
+  function applyTrendDefaults(scan) {
+    const trend = isTrendScan(scan);
+    const freshView = trend && state.tabType === "strategy" && state.trendView !== "all";
+    if (trend) {
+      if (state.tabType === "watchlist" || freshView) {
+        state.sortCol = "Weeks in Signal"; state.sortDir = "asc";
+      } else {
+        state.sortCol = scan.score_field; state.sortDir = "desc"; state.minScore = 0;
+      }
+      $("score").value = state.minScore;
+      $("scoreVal").textContent = state.minScore;
+    }
+    $("scoreWrap").style.display = freshView ? "none" : "";
+    [...$("trendView").children].forEach(b => b.className = b.dataset.v === state.trendView ? "on" : "");
   }
 
   function syncSeg() {
@@ -525,6 +585,10 @@
       ? watchlistRows()
       : scan.rows.map(r => ({ r, stale: false, asOf: stamp }));
 
+    const trend = isTrendScan(scan);
+    const freshWant = trend && !isWL && state.trendView !== "all"
+      ? (state.trendView === "buys" ? "BUY" : "SELL") : null;
+
     entries = entries.filter(({ r }) => {
       if (q) {
         // A ticker/name search finds the stock regardless of score slider or market.
@@ -533,20 +597,25 @@
       }
       const sv = r[sf];
       if (!isWL && typeof sv !== "number") return false;   // strategy: drop errored rows
-      if (typeof sv === "number" && sv < state.minScore) return false;
       if (state.market !== "All" && r.Market !== state.market) return false;
+      // Trend fresh views: signals that changed within the last 4 weeks (no score floor).
+      if (freshWant) return r.Signal === freshWant && r["Weeks in Signal"] <= TREND_FRESH_WEEKS;
+      if (typeof sv === "number" && sv < state.minScore) return false;
       return true;
     });
 
+    // Ties (e.g. many crosses in the same week) go to the widest gap between the lines.
+    const tie = trend ? (A, B) => Math.abs(B.r["Separation %"] || 0) - Math.abs(A.r["Separation %"] || 0) : () => 0;
     const col = state.sortCol, dir = state.sortDir === "asc" ? 1 : -1;
     entries.sort((A, B) => {
       let x = A.r[col], y = B.r[col];
       const xn = (x === null || x === undefined || x === ""), yn = (y === null || y === undefined || y === "");
-      if (xn && yn) return 0;
+      if (xn && yn) return tie(A, B);
       if (xn) return 1;        // nulls always last
       if (yn) return -1;
-      if (typeof x === "number" && typeof y === "number") return (x - y) * dir;
-      return String(x).localeCompare(String(y)) * dir;
+      const c = (typeof x === "number" && typeof y === "number") ? (x - y) * dir
+        : String(x).localeCompare(String(y)) * dir;
+      return c || tie(A, B);
     });
     return entries;
   }
@@ -558,20 +627,30 @@
     const isWL = state.tabType === "watchlist";
     // column order: Ticker, Name, <score>, then the rest (minus hidden & dupes)
     let cols = scan.columns.filter(c => !HIDDEN_COLS.has(c));
-    // Ticker, Name, score, then % Below ATH + Analyst Upside (Oversold only), then the rest.
-    const front = ["Ticker", "Name", sf, "% Below ATH", "Analyst Upside %"];
+    // Ticker, Name, score, then the strategy's key columns (each list only matches
+    // its own scan: Below ATH + Analyst Upside for Oversold, Signal/Weeks/Separation
+    // for Trend), then the rest.
+    const front = ["Ticker", "Name", sf, "% Below ATH", "Analyst Upside %", "Signal", "Weeks in Signal", "Separation %"];
     cols = [...front.filter(c => cols.includes(c)), ...cols.filter(c => !front.includes(c))];
 
     const entries = currentRows();
     const byTkr = {};
     entries.forEach(e => { byTkr[e.r.Ticker] = e; });
+    // Trend watchlist: a watched name whose signal just flipped to SELL is an exit flag.
+    const trend = isTrendScan(scan);
+    const isExit = (e) => trend && isWL && !e.stale && e.r.Signal === "SELL" && e.r["Weeks in Signal"] <= TREND_FRESH_WEEKS;
 
     // count line
     if (isWL) {
       const total = Object.keys(wlFor(state.scanKey)).length;
       const staleN = entries.filter(e => e.stale).length;
+      const exitN = entries.filter(isExit).length;
       $("count").textContent = total === 0 ? "" :
-        entries.length + " watched" + (staleN ? "  ·  " + staleN + " not in latest scan" : "");
+        entries.length + " watched" + (staleN ? "  ·  " + staleN + " not in latest scan" : "") +
+        (exitN ? "  ·  ⚠ " + exitN + " just flipped to SELL" : "");
+    } else if (trend && state.trendView !== "all") {
+      $("count").textContent = entries.length + " fresh " + (state.trendView === "buys" ? "BUY" : "SELL") +
+        " signals (last " + TREND_FRESH_WEEKS + " weeks)" + (scan.last_run ? "  ·  scan run " + scan.last_run : "");
     } else {
       $("count").textContent = entries.length + " of " +
         scan.rows.filter(r => typeof r[sf] === "number").length + " shown" +
@@ -600,7 +679,9 @@
     });
     html += "</tr></thead><tbody>";
     entries.forEach((e, ri) => {
-      html += '<tr data-idx="' + ri + '"' + (e.stale ? ' class="stale"' : "") + ">";
+      const rowCls = [e.stale ? "stale" : "", isExit(e) ? "exitflag" : ""].filter(Boolean).join(" ");
+      html += '<tr data-idx="' + ri + '"' + (rowCls ? ' class="' + rowCls + '"' : "") +
+              (isExit(e) ? ' title="Signal just flipped to SELL"' : "") + ">";
       cols.forEach((c, i) => {
         let cls = i === 0 ? "sticky" : "";
         if (c === "Name") cls += " name";
@@ -841,8 +922,7 @@
     const bits = ["Market", "Sector", "Sub-Industry"]
       .map(k => r[k]).filter(v => v && String(v).trim());
     const sv = r[sf];
-    const ratio = (typeof sv === "number" && sMax) ? sv / sMax : 0;
-    const scls = ratio >= 0.66 ? "s-hi" : ratio <= 0.33 ? "s-lo" : "s-mid";
+    const scls = typeof sv === "number" ? scorePillClass(sv, sf, sMax) : "s-lo";
     $("dSub").innerHTML =
       bits.map(b => '<span class="badge">' + esc(b) + "</span>").join("") +
       (typeof sv === "number"
@@ -879,8 +959,9 @@
     html += '<div class="askbox"><div class="sec-title">Ask Claude</div>' +
       '<div class="askhint">Copies a prompt (with this stock\'s data) and opens Claude — paste &amp; send.</div>' +
       '<div class="askchips">' +
-      ASK_QUESTIONS.map((qq, i) => '<button class="askchip" data-q="' + i + '">' +
-        qq.icon + " " + esc(qq.label) + "</button>").join("") +
+      ASK_QUESTIONS.map((qq, i) => (qq.onlyFor && !qq.onlyFor.includes(state.scanKey)) ||
+        (qq.hideFor && qq.hideFor.includes(state.scanKey)) ? "" :
+        '<button class="askchip" data-q="' + i + '">' + qq.icon + " " + esc(qq.label) + "</button>").join("") +
       "</div></div>";
 
     // Charts view is available for scans that carry fundamentals (Oversold).
@@ -963,7 +1044,9 @@
   const ASK_QUESTIONS = [
     { icon: "🏢", label: "What they do", q: "Give me a plain-English overview of what this company actually does — its main products or services, how it makes money, roughly how big it is, and where it operates. Assume I'm not familiar with it." },
     { icon: "📰", label: "Latest news", q: "What's the latest news on this company, and what's driving the share price right now?" },
-    { icon: "📉", label: "Why so far down?", q: "Why is it trading so far below its all-time high — is it cheap for a good reason (temporary sentiment) or a bad one (a structurally broken business)?" },
+    // onlyFor / hideFor = strategy keys (state.scanKey) the chip is shown for / hidden on.
+    { icon: "🔀", label: "What's driving the trend?", onlyFor: ["trend"], q: "What's behind its current weekly trend signal (see above, including when it began) — company news, its sector, or the wider market — and does the trend look likely to persist or fade?" },
+    { icon: "📉", label: "Why so far down?", hideFor: ["trend"], q: "Why is it trading so far below its all-time high — is it cheap for a good reason (temporary sentiment) or a bad one (a structurally broken business)?" },
     { icon: "⚖️", label: "Bull vs bear", q: "Give me the bull case and the bear case for this stock as an investment right now." },
     { icon: "📊", label: "Earnings & guidance", q: "Summarise the company's most recent earnings results and forward guidance, and how the market received them." },
     { icon: "🏁", label: "Competitors", q: "Who are this company's main competitors, and how does it compare with them on growth, margins and valuation?" },
@@ -993,6 +1076,14 @@
       add("Earnings growth YoY", "Earnings Gr YoY %", "%");
       add("Debt/Equity", "Debt/Equity");
       add("Analyst upside", "Analyst Upside %", "%");
+    } else if (isTrendScan(scan)) {
+      add("Weekly trend signal", "Signal");
+      add("Weeks in this signal", "Weeks in Signal");
+      add("Signal began (week of)", "Last Cross");
+      add("Gap between short- and long-term averages", "Separation %", "%");
+      add("Long-term average rising?", "Long Ribbon Rising?");
+      add("Momentum building?", "Momentum Building?");
+      add("Price", "Price");
     } else {
       add("Price", "Price");
       add("Accumulation score", "Accumulation Score (0-4)");
@@ -1009,7 +1100,10 @@
     const isOversold = scan.columns.includes("ROE %") || scan.columns.includes("% Below ATH");
     const screen = isOversold
       ? "oversold-quality (beaten-down but still fundamentally healthy)"
-      : "early-accumulation / technical";
+      : isTrendScan(scan)
+        ? "weekly trend (a Guppy moving-average crossover: BUY when the average of the 3- to 15-week " +
+          "EMAs is above the average of the 30- to 60-week EMAs, SELL when below)"
+        : "early-accumulation / technical";
     return "I'm researching a stock from my personal " + screen + " stock screen. " +
       "Here's the data I already have:\n\n" + askContext(r, scan) + "\n\nQuestion: " + question;
   }
