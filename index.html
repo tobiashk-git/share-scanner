@@ -123,6 +123,23 @@
       border-bottom:1px solid var(--border);font-weight:600;}
     .notes{margin-top:.8rem;background:var(--panel);border:1px solid var(--border);border-radius:.6rem;
       padding:.6rem .7rem;font-size:.8rem;color:#ffd98a;}
+    /* weekly trend chart (Trend detail) */
+    .rib{position:relative;margin:.1rem 0 .3rem;background:var(--panel);border:1px solid var(--border);border-radius:.6rem;padding:.45rem .35rem .4rem;}
+    .rib svg{display:block;width:100%;height:auto;touch-action:pan-y;user-select:none;-webkit-user-select:none;}
+    .rib .gl{stroke:var(--border);stroke-width:1;}
+    .rib .fl{stroke:var(--muted);stroke-width:1;stroke-dasharray:2 3;opacity:.45;}
+    .rib .tx{fill:var(--muted);font-size:9px;}
+    .rib .tx.end{font-size:9.5px;}
+    .rib .stx{fill:#fff;font-size:8.5px;font-weight:700;letter-spacing:.4px;}
+    .rib .mk{fill:var(--text);stroke:var(--panel);stroke-width:2;}
+    .rib .xh{stroke:var(--text);stroke-width:1;opacity:.5;}
+    .rib .hd{stroke:var(--panel);stroke-width:2;}
+    .ribmsg{padding:1.6rem .8rem;text-align:center;color:var(--muted);font-size:.8rem;}
+    .riblg{display:flex;flex-wrap:wrap;gap:.2rem .8rem;font-size:.7rem;color:var(--muted);padding:.35rem .35rem 0;}
+    .riblg i{display:inline-block;width:14px;height:3px;border-radius:2px;vertical-align:middle;margin-right:.3rem;}
+    .ribtip{position:absolute;top:.5rem;pointer-events:none;background:var(--panel2);border:1px solid var(--border);border-radius:.45rem;
+      padding:.35rem .55rem;font-size:.72rem;line-height:1.45;color:var(--text);box-shadow:0 4px 14px rgba(0,0,0,.35);white-space:nowrap;}
+    .ribtip[hidden]{display:none;}
     details.method{margin-top:1rem;border-top:1px solid var(--border);padding-top:.6rem;}
     details.method summary{cursor:pointer;font-size:.8rem;color:var(--muted);font-weight:600;list-style:none;}
     details.method summary::-webkit-details-marker{display:none;}
@@ -907,6 +924,142 @@
     return h + "</div>";
   }
 
+  // ---- weekly trend chart (Trend scan) ----
+  // Two years of weekly price with the short-term (blue) and long-term (red) average lines and
+  // the BUY/SELL signal underneath. The series live in their own file (too big for results.json),
+  // fetched the first time a Trend detail opens and kept for the session; the SW caches it offline.
+  const chartCache = {};
+  function loadCharts(scan) {
+    const key = scan.chart_file + "|" + (scan.chart_at || "");
+    if (!chartCache[key]) {
+      chartCache[key] = fetch(scan.chart_file).then(resp => {
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        return resp.json();
+      }).catch(e => { delete chartCache[key]; throw e; });
+    }
+    return chartCache[key];
+  }
+  // Series colours: validated (dataviz validate_palette.js, all pairs) on the chart's #182f4a surface.
+  // Price vs long avg sits at the colour-blind floor, so every line also carries an end label and a
+  // legend entry. The strip uses the status pair, which is NOT colour-blind safe on its own, so SELL
+  // runs are hatched and named as well.
+  const RIB = { short: "#3987e5", long: "#e66767", price: "#199e70", buy: "#0ca30c", sell: "#d03b3b" };
+  const RIB_G = { W: 340, H: 196, L: 4, R: 298, T: 8, B: 150, ST: 158, SH: 15 };
+  const ribNum = v => v >= 1000 ? Math.round(v).toLocaleString("en-GB") : v >= 100 ? v.toFixed(1) : v.toFixed(2);
+  const ribDay = iso => new Date(iso + "T12:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "2-digit" });
+
+  function ribbonDates(ch) {
+    if (ch.d) return ch.d;
+    const t0 = new Date(ch.t0 + "T12:00:00Z");
+    return ch.c.map((_, i) => new Date(t0.getTime() + i * 7 * 864e5).toISOString().slice(0, 10));
+  }
+
+  function ribbonHTML(ch) {
+    const { W, H, L, R, T, B, ST, SH } = RIB_G, n = ch.c.length, dates = ribbonDates(ch);
+    const all = ch.c.concat(ch.b, ch.r);
+    let lo = Math.min(...all), hi = Math.max(...all);
+    const pad = (hi - lo) * 0.06 || 1; lo -= pad; hi += pad;
+    const X = i => L + (n > 1 ? i / (n - 1) : 0) * (R - L);
+    const Y = v => B - (v - lo) / (hi - lo) * (B - T);
+    const path = a => a.map((v, i) => (i ? "L" : "M") + X(i).toFixed(1) + " " + Y(v).toFixed(1)).join("");
+    let svg = '<defs><pattern id="ribHatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">' +
+              '<line x1="0" y1="0" x2="0" y2="5" stroke="rgba(0,0,0,.4)" stroke-width="2"/></pattern></defs>';
+    // Recessive gridlines at round prices, labelled inside the plot on the left.
+    const raw = (hi - lo) / 4, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => s >= raw);
+    const dp = step >= 1 ? (Number.isInteger(step) ? 0 : 1) : Math.min(4, Math.ceil(-Math.log10(step)) + 1);
+    for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) {
+      svg += '<line class="gl" x1="' + L + '" x2="' + R + '" y1="' + Y(v).toFixed(1) + '" y2="' + Y(v).toFixed(1) + '"/>' +
+             '<text class="tx" x="' + (L + 2) + '" y="' + (Y(v) - 2.5).toFixed(1) + '">' +
+             v.toLocaleString("en-GB", { minimumFractionDigits: dp, maximumFractionDigits: dp }) + "</text>";
+    }
+    // Month ticks: a label at each January and July.
+    dates.forEach((d, i) => {
+      if (!i || d.slice(5, 7) === dates[i - 1].slice(5, 7)) return;
+      const m = +d.slice(5, 7);
+      if (m !== 1 && m !== 7) return;
+      const lbl = new Date(d + "T12:00:00Z").toLocaleDateString("en-GB", { month: "short", year: "2-digit" });
+      svg += '<line class="gl" x1="' + X(i).toFixed(1) + '" x2="' + X(i).toFixed(1) + '" y1="' + B + '" y2="' + (ST + SH) + '"/>' +
+             '<text class="tx" text-anchor="middle" x="' + X(i).toFixed(1) + '" y="' + (H - 4) + '">' + lbl + "</text>";
+    });
+    // Signal flips: a faint line through the plot.
+    const flips = [];
+    for (let i = 1; i < n; i++) if (ch.s[i] !== ch.s[i - 1]) flips.push(i);
+    flips.forEach(i => { svg += '<line class="fl" x1="' + X(i).toFixed(1) + '" x2="' + X(i).toFixed(1) + '" y1="' + T + '" y2="' + B + '"/>'; });
+    // Lines: price thin and quiet behind the two averages.
+    svg += '<path d="' + path(ch.c) + '" fill="none" stroke="' + RIB.price + '" stroke-width="1.3" stroke-linejoin="round"/>' +
+           '<path d="' + path(ch.r) + '" fill="none" stroke="' + RIB.long + '" stroke-width="2" stroke-linejoin="round"/>' +
+           '<path d="' + path(ch.b) + '" fill="none" stroke="' + RIB.short + '" stroke-width="2" stroke-linejoin="round"/>';
+    // Flip markers on the blue line, shape carries the direction (▲ to BUY, ▼ to SELL).
+    flips.forEach(i => {
+      const x = X(i), y = Y(ch.b[i]), up = ch.s[i] === "B", s = 5;
+      const pts = up ? [x, y - s, x - s, y + s * 0.8, x + s, y + s * 0.8] : [x, y + s, x - s, y - s * 0.8, x + s, y - s * 0.8];
+      svg += '<polygon class="mk" points="' + pts.map(p => p.toFixed(1)).join(" ") + '"/>';
+    });
+    // Signal strip: one segment per run, named when there's room.
+    let start = 0;
+    for (let i = 1; i <= n; i++) {
+      if (i < n && ch.s[i] === ch.s[start]) continue;
+      const x0 = start ? (X(start - 1) + X(start)) / 2 : L, x1 = i < n ? (X(i - 1) + X(i)) / 2 : R, buy = ch.s[start] === "B";
+      const seg = 'x="' + (x0 + 1).toFixed(1) + '" y="' + ST + '" width="' + Math.max(x1 - x0 - 2, 1).toFixed(1) + '" height="' + SH + '" rx="3"';
+      svg += "<rect " + seg + ' fill="' + (buy ? RIB.buy : RIB.sell) + '" opacity=".85"/>' +
+             (buy ? "" : "<rect " + seg + ' fill="url(#ribHatch)"/>');
+      if (x1 - x0 > 30) svg += '<text class="stx" text-anchor="middle" x="' + ((x0 + x1) / 2).toFixed(1) + '" y="' + (ST + SH - 4) + '">' + (buy ? "BUY" : "SELL") + "</text>";
+      start = i;
+    }
+    // Direct labels at the line ends, nudged apart so they never overlap.
+    const ends = [["Short", ch.b[n - 1]], ["Long", ch.r[n - 1]], ["Price", ch.c[n - 1]]]
+      .map(([t, v]) => ({ t, y: Y(v) })).sort((a, b) => a.y - b.y);
+    for (let k = 1; k < ends.length; k++) ends[k].y = Math.max(ends[k].y, ends[k - 1].y + 11);
+    const over = ends[ends.length - 1].y - (B + 2);
+    if (over > 0) ends.forEach(e => e.y -= over);
+    ends.forEach(e => { svg += '<text class="tx end" x="' + (R + 5) + '" y="' + (e.y + 3).toFixed(1) + '">' + e.t + "</text>"; });
+    // Hover layer: crosshair + dots, positioned by wireRibbon.
+    svg += '<g class="hov" style="display:none"><line class="xh" y1="' + T + '" y2="' + (ST + SH) + '"/>' +
+           '<circle class="hd" r="3.5" fill="' + RIB.price + '"/><circle class="hd" r="4" fill="' + RIB.long + '"/>' +
+           '<circle class="hd" r="4" fill="' + RIB.short + '"/></g>';
+    return '<svg viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="Weekly price with short- and long-term average lines over two years">' + svg + "</svg>" +
+      '<div class="ribtip" hidden></div>' +
+      '<div class="riblg"><span><i style="background:' + RIB.short + '"></i>Short-term avg (3–15 wk)</span>' +
+      '<span><i style="background:' + RIB.long + '"></i>Long-term avg (30–60 wk)</span>' +
+      '<span><i style="background:' + RIB.price + ';height:1.5px"></i>Price</span>' +
+      "<span>▲▼ signal flips · strip = BUY / SELL (hatched)</span></div>";
+  }
+
+  // Crosshair + tooltip: follows the pointer (or a finger dragged sideways) to the nearest week.
+  function wireRibbon(el, ch) {
+    const { W, L, R } = RIB_G, n = ch.c.length, dates = ribbonDates(ch);
+    const svg = el.querySelector("svg"), hov = svg.querySelector(".hov"), tip = el.querySelector(".ribtip");
+    const all = ch.c.concat(ch.b, ch.r);
+    let lo = Math.min(...all), hi = Math.max(...all);
+    const pad = (hi - lo) * 0.06 || 1; lo -= pad; hi += pad;
+    const X = i => L + (n > 1 ? i / (n - 1) : 0) * (R - L);
+    const Y = v => RIB_G.B - (v - lo) / (hi - lo) * (RIB_G.B - RIB_G.T);
+    const show = ev => {
+      const box = svg.getBoundingClientRect();
+      const x = (ev.clientX - box.left) / box.width * W;
+      const i = Math.max(0, Math.min(n - 1, Math.round((x - L) / (R - L) * (n - 1))));
+      const xi = X(i).toFixed(1);
+      hov.style.display = "";
+      hov.querySelector(".xh").setAttribute("x1", xi); hov.querySelector(".xh").setAttribute("x2", xi);
+      const dots = hov.querySelectorAll(".hd");
+      [ch.c[i], ch.r[i], ch.b[i]].forEach((v, k) => { dots[k].setAttribute("cx", xi); dots[k].setAttribute("cy", Y(v).toFixed(1)); });
+      const gap = (ch.b[i] / ch.r[i] - 1) * 100;
+      tip.innerHTML = "<b>Week of " + ribDay(dates[i]) + "</b><br>Price " + ribNum(ch.c[i]) +
+        "<br>Short avg " + ribNum(ch.b[i]) + " · Long avg " + ribNum(ch.r[i]) +
+        "<br>Gap " + (gap > 0 ? "+" : "") + gap.toFixed(1) + "% · <b>" + (ch.s[i] === "B" ? "BUY" : "SELL") + "</b>";
+      tip.hidden = false;
+      // Keep the tip on the side away from the pointer.
+      const left = X(i) / W < 0.5;
+      tip.style.left = left ? "" : ".5rem"; tip.style.right = left ? ".5rem" : "";
+    };
+    const hide = () => { hov.style.display = "none"; tip.hidden = true; };
+    svg.addEventListener("pointermove", show);
+    svg.addEventListener("pointerdown", show);
+    svg.addEventListener("pointerleave", hide);
+    svg.addEventListener("pointercancel", hide);
+  }
+
   // ---- detail sheet ----
   function openDetail(entry) {
     const r = entry.r;
@@ -953,6 +1106,13 @@
       '<a class="actbtn" href="' + esc(yurl) + '" target="_blank" rel="noopener">Chart ↗</a>' +
       "</div>" +
       '<div class="acthint">Copy → paste into Trading 212 search · Chart opens Yahoo Finance</div>';
+
+    // Trend scan: the blue/red average lines over two years (filled in once the series load).
+    const ribbon = isTrendScan(scan) && scan.chart_file;
+    if (ribbon) {
+      html += '<div class="sec-title">Weekly trend · last 2 years</div>' +
+        '<div class="rib" id="dRib"><div class="ribmsg">Loading chart…</div></div>';
+    }
 
     // Ask Claude: prepared questions that hand off to the user's Claude account.
     // Boxed so it reads as distinct from the in-app Numbers/Charts view below.
@@ -1016,6 +1176,21 @@
     $("dBody").innerHTML = html;
     $("dBody").scrollTop = 0;
     $("sheet").hidden = false;
+
+    if (ribbon) {
+      const ribMsg = t => '<div class="ribmsg">' + t + "</div>";
+      loadCharts(scan).then(d => {
+        const el = $("dBody").querySelector("#dRib");
+        if (!el || $("dTk").textContent !== (r.Ticker || "")) return;   // sheet moved on meanwhile
+        const ch = d.rows && d.rows[r.Ticker];
+        if (!ch) { el.innerHTML = ribMsg("No chart for this share (not enough weekly history)."); return; }
+        el.innerHTML = ribbonHTML(ch);
+        wireRibbon(el, ch);
+      }).catch(() => {
+        const el = $("dBody").querySelector("#dRib");
+        if (el) el.innerHTML = ribMsg("Chart unavailable — needs a connection the first time.");
+      });
+    }
 
     const wb = $("dBody").querySelector("#dWatch");
     if (wb) wb.onclick = () => {

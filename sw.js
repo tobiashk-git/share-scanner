@@ -6,7 +6,7 @@
 //     when online but the last successful scan still shows when offline.
 // Bump CACHE_VERSION whenever the app shell changes to retire old caches.
 
-const CACHE_VERSION = "scanner-v21";
+const CACHE_VERSION = "scanner-v22";
 const SHELL = [
   "./",
   "./index.html",
@@ -35,7 +35,8 @@ self.addEventListener("fetch", (event) => {
   if (request.method !== "GET") return;
 
   const url = new URL(request.url);
-  const isData = url.pathname.endsWith("results.json");
+  // Data files: results.json and the Trend chart series (trend_history.json).
+  const isData = url.pathname.endsWith("results.json") || url.pathname.endsWith("trend_history.json");
   // The HTML document (start_url "." or index.html, or any navigation) must be
   // network-first so a new app version is picked up on the next load. Cache-first
   // here was why the phone kept showing the old build.
