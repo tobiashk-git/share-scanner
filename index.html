@@ -701,6 +701,7 @@
   // Eligible: any share whose weekly trend signal is BUY. Each strategy adds 0-1:
   // trend freshness score / 4, quality checks passed as a share of those with data
   // (0 if it isn't on the Oversold list), accumulation score / 4. Combined 0-3.
+  // My Dashboard's "Share scanner — Top 10" panel ranks the same way: keep the two in step.
   const TOP_N = 10;
   const TOP_SF = "Combined (0-3)";
   function qualityRatio(o) {
